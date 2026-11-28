@@ -1,0 +1,86 @@
+-- Proof for Spaceghost/nelua at 0ee4de241eb4e34a85bb71e5a08e8ccb5867e329.
+-- No Nelt APIs and no syntax extensions. No database or cache implementation.
+require 'string'
+
+-- Typed configuration and validation run at compile time.
+local LayerKind = @enum(uint8){Memory = 0, SQLite}
+local CacheLayer = @record{
+  kind: LayerKind,
+  capacity_bytes: uint64,
+  ttl_seconds: uint32,
+}
+local CachePolicy = @record{
+  resource: string,
+  max_age_seconds: uint32,
+  layers: [2]CacheLayer,
+}
+
+local function validate_policy(policy: CachePolicy): CachePolicy <comptime>
+  assert(policy.resource ~= '', 'cache resource name must not be empty')
+  assert(policy.max_age_seconds > 0, 'cache maximum age must be positive')
+  for i = 0, 1 do
+    assert(policy.layers[i].capacity_bytes > 0, 'cache capacity must be positive')
+    assert(policy.layers[i].ttl_seconds > 0, 'cache TTL must be positive')
+    assert(policy.layers[i].ttl_seconds <= policy.max_age_seconds,
+           'cache TTL exceeds maximum age')
+  end
+  assert(policy.layers[0].kind == LayerKind.Memory, 'first cache layer must be memory')
+  assert(policy.layers[1].kind == LayerKind.SQLite, 'second cache layer must be SQLite')
+  return policy
+end
+
+local REPORT_CACHE <comptime> = validate_policy(CachePolicy{
+  resource = 'reports',
+  max_age_seconds = 30,
+  layers = {
+    {kind = LayerKind.Memory, capacity_bytes = 16 * 1024 * 1024, ttl_seconds = 2},
+    {kind = LayerKind.SQLite, capacity_bytes = 256 * 1024 * 1024, ttl_seconds = 30},
+  },
+})
+
+-- These are host Lua descriptors, consumed by the Nelua preprocessor.
+-- Handler names connect to ordinary functions; they are not CTFE function values.
+##[[
+local routes = {
+  {method = 'GET', path = '/stock', handler = 'list_stock'},
+  {method = 'POST', path = '/reserve', handler = 'reserve_stock'},
+}
+local seen = {}
+for _, route in ipairs(routes) do
+  local key = route.method .. ' ' .. route.path
+  static_assert(not seen[key], 'duplicate route: ' .. key)
+  seen[key] = true
+end
+]]
+
+local function list_stock(): integer
+  return 200
+end
+
+local function reserve_stock(): integer
+  return 201
+end
+
+local function dispatch(method: string, path: string): integer
+  ## for _, route in ipairs(routes) do
+  if method == #[route.method]# and path == #[route.path]# then
+    return #|route.handler|#()
+  end
+  ## end
+  return 404
+end
+
+-- Runtime checks: constants materialize as ordinary values when copied.
+local copy = REPORT_CACHE
+copy.layers[0].ttl_seconds = 1
+local index = 0
+assert(REPORT_CACHE.layers[index].ttl_seconds == 2)
+assert(copy.layers[0].ttl_seconds == 1)
+assert(REPORT_CACHE.layers[1].capacity_bytes == 256 * 1024 * 1024)
+
+-- Only exact method/path dispatch is claimed here.
+assert(dispatch('GET', '/stock') == 200)
+assert(dispatch('POST', '/reserve') == 201)
+assert(dispatch('POST', '/stock') == 404)
+assert(dispatch('GET', '/stock/1') == 404)
+print('comptime configuration and generated routing OK')

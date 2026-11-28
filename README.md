@@ -13,9 +13,10 @@ native compilation. PostgreSQL and SQLite share an application contract, with st
 policies declared alongside the code. HTTP, optional Lua, templates, and background work belong to
 the same project.
 
-> **Status: design stage.** This repository currently contains the specification below. There is no
-> runnable Nelt CLI or database adapter yet. The examples describe the intended API; the custom
-> syntax, libraries, and commands still need implementation.
+> **Status: design stage.** This repository contains a design specification and a runnable
+> [compiler example](examples/comptime-routing.nelua). There is no Nelt CLI or database adapter yet.
+> The Depot application below is a DSL design study. Its syntax, libraries, and commands still need
+> implementation. The first implementation will use ordinary Nelua APIs.
 
 [The application](#the-application) · [Storage and caching](#storage-and-caching) · [Compile-time construction](#compile-time-construction) · [PostgreSQL and SQLite](#postgresql-and-sqlite) · [First implementation](#first-implementation)
 
@@ -27,8 +28,12 @@ records events for delivery after commit. A retry of an HTTP reservation request
 original result without reserving more stock. Its opening declarations select compatible hosts,
 authoritative storage, and two cache layers for reporting.
 
-**Design sketch:** this is proposed Nelt syntax, not a program that today's Nelua compiler can run.
-Names such as `Context`, `transaction`, and `outbox` describe framework contracts to implement.
+**DSL design study:** this is proposed Nelt syntax, not a program that today's Nelua compiler can
+run. Implementing it requires an application and query compiler as well as the framework libraries.
+Names such as `Context`, `transaction`, and `outbox` describe contracts to implement. In particular,
+`<comptime>` does not give arbitrary blocks compile-time semantics; Nelt would have to define and
+lower every such block. A [working example](#a-working-compiler-example) below demonstrates the
+smaller foundation already supported by the fork.
 
 ```lua
 #syntax 'nelt.syntax'
@@ -374,11 +379,23 @@ IDs; generated initialization resolves their runtime bindings.
 Nelt targets [Spaceghost's Nelua fork][nelua], documented at [nelua.tech](https://nelua.tech/). The
 language provides three distinct tools for building the framework:
 
-| Mechanism | Work assigned to it |
+| Mechanism | Proposed use |
 | --- | --- |
 | Syntax extensions | Parse declarations such as `relation` and `routes`, then lower them into ordinary Nelua syntax trees. |
 | Typed compile-time evaluation | Validate static descriptor values and construct column maps, capability sets, route lookup data, and cache policy metadata. |
 | Lua preprocessing and type inspection | Generate records, typed accessors, codecs, dispatch functions, and host callback bindings. |
+
+These mechanisms have different boundaries. [Syntax extension builders][syntax-extension-source]
+run after parsing and before type analysis, and return ordinary Nelua syntax trees. They can emit
+preprocessor constructs for later type-aware generation, but cannot directly resolve types at the
+parsing stage. [Preprocessing and analysis][preprocessor-source] then proceed incrementally as
+nodes are visited.
+
+The example's SQL-shaped `from`, `where`, `select`, and `update` forms require a query expression
+model with column resolution, parameter binding, type checks, and SQL NULL semantics. Parsing those
+words does not supply that model. Similarly, named arguments, default operation parameters, and
+units such as `16 MiB` are proposed syntax to lower explicitly. The complete application DSL is a
+substantial frontend, and is not a prerequisite for the initial library implementation.
 
 The fork's [CTFE evaluator][ctfe] supports scalar values, strings, enums, fixed arrays, and ordinary
 records. It currently excludes pointer-bearing records, optionals, variants, closures, dynamic
@@ -386,9 +403,42 @@ containers, and external I/O. Route descriptions therefore carry stable handler 
 connects those IDs to generated functions. Nullable application rows and runtime callbacks are
 separate from the data evaluated by CTFE.
 
-The `routes <comptime>` block describes static route structure. Request paths, credentials, query
-parameters, and payloads are runtime values. Likewise, `now()` runs when a record is created; a
-database URL or webhook secret is read by the host at runtime.
+The proposed `routes <comptime>` block describes static route structure; the block itself is not a
+native Nelua construct. Request paths, credentials, query parameters, and payloads are runtime
+values. Likewise, `now()` would run when a record is created; a database URL or webhook secret would
+be read by the host at runtime. Transaction completion, error propagation, cache expiry, and event
+delivery require runtime implementations. Compile-time checks can validate declared capabilities;
+adapter tests must establish whether the host actually provides them.
+
+### A working compiler example
+
+[`examples/comptime-routing.nelua`](examples/comptime-routing.nelua) uses ordinary Nelua syntax and
+the built-in Lua preprocessor. It was compiled and run with [Spaceghost/nelua at
+`0ee4de2`][verified-compiler]. It contains:
+
+- A typed cache policy with two fixed layers, validated by a `<comptime>` function.
+- Route descriptions checked for duplicate method/path pairs by the Lua preprocessor.
+- A dispatcher generated as direct calls to ordinary typed handler functions.
+
+With that compiler available as `nelua`, run:
+
+```sh
+nelua examples/comptime-routing.nelua
+```
+
+Expected output:
+
+```text
+comptime configuration and generated routing OK
+```
+
+Two negative checks were also verified: adding a duplicate `GET /stock` route fails compilation,
+and setting a layer's TTL to 31 seconds with a maximum age of 30 fails compile-time evaluation.
+
+This example establishes configuration validation and exact method/path dispatch. Its handlers
+return test status codes; it does not implement an HTTP server, database access, or cache storage.
+The cache validator checks configuration values. Enforcing freshness still requires runtime
+timestamps and expiry behavior.
 
 ### Routes in both directions
 
@@ -509,15 +559,16 @@ never silently narrow a column because another host has a smaller type.
 The first release should demonstrate one relation in native Nelua, SQLite, and PostgreSQL, with the
 same verified read and write behavior. Work proceeds in five increments:
 
-1. **Schema and native kernel.** Typed descriptors, explicit errors, cursor ownership, and generated
-   accessors. Pin the Nelua compiler revision and retain generated C for inspection.
+1. **Schema and native kernel.** Ordinary Nelua APIs for typed descriptors, explicit errors, cursor
+   ownership, and generated accessors. Pin the Nelua compiler revision and retain generated C for
+   inspection. Establish each generated call's library equivalent before introducing syntax.
 2. **SQLite adapter.** Reads, scalar functions, virtual-table writes, transaction rollback, and
    savepoints. Check results against ordinary SQLite tables containing the same data.
 3. **PostgreSQL adapter.** FDW scans and mutations, extension functions, memory contexts, error
    boundaries, and transaction enlistment. Check results against ordinary PostgreSQL tables.
-4. **The Depot application.** Compile the single-file example, add HTTP dispatch and durable
-   workers, and test concurrent reservations, tenant boundaries, retries, and crashes around event
-   delivery.
+4. **The Depot application.** Implement its behavior in one file using ordinary Nelua APIs, add
+   HTTP dispatch and durable workers, and test concurrent reservations, tenant boundaries, retries,
+   and crashes around event delivery. Add concise syntax where its lowering has been demonstrated.
 5. **Layered reads.** Implement the declared memory and SQLite caches against both providers. Test
    expiry through promotions, authorization changes, rolled-back writes, lost invalidations, and
    source failure. Additional hosts follow this compatibility baseline.
@@ -541,6 +592,9 @@ version, and hardware with every result. Performance claims begin with reproduci
 
 [nelua]: https://github.com/Spaceghost/nelua
 [ctfe]: https://github.com/Spaceghost/nelua/blob/master/docs/pages/comptime.md
+[verified-compiler]: https://github.com/Spaceghost/nelua/commit/0ee4de241eb4e34a85bb71e5a08e8ccb5867e329
+[syntax-extension-source]: https://github.com/Spaceghost/nelua/blob/0ee4de241eb4e34a85bb71e5a08e8ccb5867e329/lualib/nelua/syntaxext.lua
+[preprocessor-source]: https://github.com/Spaceghost/nelua/blob/0ee4de241eb4e34a85bb71e5a08e8ccb5867e329/lualib/nelua/preprocessor.lua
 [runtime-free]: https://github.com/Spaceghost/nelua/blob/master/docs/pages/runtime-free.md
 [pg-fdw]: https://www.postgresql.org/docs/current/fdw-callbacks.html
 [sqlite-vtab]: https://sqlite.org/vtab.html
